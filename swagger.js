@@ -161,9 +161,9 @@ module.exports = {
     "/api/focus/pull": {
       post: {
         tags: ["Focus"],
-        summary: "拉取事项与周格子",
+        summary: "拉取事项与日时段",
         description:
-          "一次拉回当前用户全部事项；按 weekKeys 批量拉取周格子。文档不存在时对应字段为 null。",
+          "一次拉回当前用户全部事项；按 dates 批量拉取每日时段。某日无数据时对应值为 null。",
         parameters: [{ $ref: "#/components/parameters/XWxOpenid" }],
         requestBody: {
           required: false,
@@ -173,7 +173,7 @@ module.exports = {
                 $ref: "#/components/schemas/FocusPullRequest",
               },
               example: {
-                weekKeys: ["2026-08-03", "2026-07-27"],
+                dates: ["2026-08-09", "2026-08-10"],
               },
             },
           },
@@ -247,19 +247,19 @@ module.exports = {
         },
       },
     },
-    "/api/focus/upsertWeek": {
+    "/api/focus/upsertDay": {
       post: {
         tags: ["Focus"],
-        summary: "按周 upsert 格子",
+        summary: "按日 upsert 时段",
         description:
-          "按 weekKey 整周替换 cells。重置本周时传 cells: {}。使用文档级 updatedAt 做 LWW。",
+          "按 date 整日替换 slots（稀疏 map，key 为小时 0-23）。清空该日时传 slots: {}。与该日已有时段的 max(updatedAt) 做 LWW。",
         parameters: [{ $ref: "#/components/parameters/XWxOpenid" }],
         requestBody: {
           required: true,
           content: {
             "application/json": {
               schema: {
-                $ref: "#/components/schemas/FocusUpsertWeekRequest",
+                $ref: "#/components/schemas/FocusUpsertDayRequest",
               },
             },
           },
@@ -270,7 +270,7 @@ module.exports = {
             content: {
               "application/json": {
                 schema: {
-                  $ref: "#/components/schemas/FocusUpsertWeekResponse",
+                  $ref: "#/components/schemas/FocusUpsertDayResponse",
                 },
               },
             },
@@ -454,42 +454,40 @@ module.exports = {
           schemaVersion: { type: "integer", example: 1 },
         },
       },
-      FocusWeekDoc: {
+      FocusDayDoc: {
         type: "object",
         nullable: true,
         properties: {
-          _id: {
-            type: "string",
-            description: "${openid}_${weekKey}",
-            example: "oABC123openid_2026-08-03",
-          },
           openid: { type: "string" },
-          weekKey: {
+          date: {
             type: "string",
-            description: "周一日期 YYYY-MM-DD",
-            example: "2026-08-03",
+            description: "日期 YYYY-MM-DD",
+            example: "2026-08-09",
           },
-          cells: {
+          slots: {
             type: "object",
             additionalProperties: { type: "string" },
-            description: "稀疏格子 map，key 为 d{0-6}-h{0-23}",
+            description: "稀疏时段 map，key 为小时 0-23，value 为 activityId",
             example: {
-              "d0-h9": "act_m5k2_ab12cd",
-              "d2-h14": "act_m5k3_ef34gh",
+              "9": "act_m5k2_ab12cd",
+              "14": "act_m5k3_ef34gh",
             },
           },
-          updatedAt: { type: "number" },
+          updatedAt: {
+            type: "number",
+            description: "该日时段中的最大修订时间（ms）",
+          },
           schemaVersion: { type: "integer", example: 1 },
         },
       },
       FocusPullRequest: {
         type: "object",
         properties: {
-          weekKeys: {
+          dates: {
             type: "array",
             items: { type: "string" },
-            description: "要拉取的周 key 列表（周一 YYYY-MM-DD）",
-            example: ["2026-08-03", "2026-07-27"],
+            description: "要拉取的日期列表（YYYY-MM-DD）",
+            example: ["2026-08-09", "2026-08-10"],
           },
         },
       },
@@ -501,12 +499,12 @@ module.exports = {
             type: "object",
             properties: {
               activities: { $ref: "#/components/schemas/FocusActivitiesDoc" },
-              weeks: {
+              days: {
                 type: "object",
                 additionalProperties: {
-                  $ref: "#/components/schemas/FocusWeekDoc",
+                  $ref: "#/components/schemas/FocusDayDoc",
                 },
-                description: "以 weekKey 为键；不存在的周为 null",
+                description: "以 date 为键；无数据的日期为 null",
               },
             },
           },
@@ -553,20 +551,21 @@ module.exports = {
           },
         },
       },
-      FocusUpsertWeekRequest: {
+      FocusUpsertDayRequest: {
         type: "object",
-        required: ["weekKey", "cells", "updatedAt"],
+        required: ["date", "slots", "updatedAt"],
         properties: {
-          weekKey: {
+          date: {
             type: "string",
-            example: "2026-08-03",
+            example: "2026-08-09",
           },
-          cells: {
+          slots: {
             type: "object",
             additionalProperties: { type: "string" },
+            description: "稀疏时段 map，key 为小时 0-23",
             example: {
-              "d0-h9": "act_m5k2_ab12cd",
-              "d0-h10": "act_m5k2_ab12cd",
+              "9": "act_m5k2_ab12cd",
+              "10": "act_m5k2_ab12cd",
             },
           },
           updatedAt: {
@@ -579,7 +578,7 @@ module.exports = {
           },
         },
       },
-      FocusUpsertWeekResponse: {
+      FocusUpsertDayResponse: {
         type: "object",
         properties: {
           code: { type: "integer", example: 0 },
@@ -588,7 +587,7 @@ module.exports = {
             properties: {
               accepted: { type: "boolean" },
               reason: { type: "string", example: "lww_reject" },
-              week: { $ref: "#/components/schemas/FocusWeekDoc" },
+              day: { $ref: "#/components/schemas/FocusDayDoc" },
             },
           },
         },

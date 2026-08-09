@@ -1,11 +1,12 @@
 const express = require("express");
-const { FocusActivity, FocusWeekCell } = require("../db");
+const { Op } = require("sequelize");
+const { FocusActivity, FocusDaySlot } = require("../db");
 
 const router = express.Router();
 
 const SCHEMA_VERSION = 1;
-const WEEK_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
-const CELL_KEY_RE = /^d([0-6])-h([0-9]|1[0-9]|2[0-3])$/;
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const HOUR_KEY_RE = /^(?:[0-9]|1[0-9]|2[0-3])$/;
 
 function requireOpenid(req, res) {
   const openid = req.headers["x-wx-openid"];
@@ -19,17 +20,48 @@ function requireOpenid(req, res) {
   return openid;
 }
 
-function toPlain(doc) {
+function toActivityPlain(doc) {
   if (!doc) return null;
   const data = typeof doc.toJSON === "function" ? doc.toJSON() : doc;
   return {
     _id: data._id,
     openid: data.openid,
-    ...(data.weekKey !== undefined ? { weekKey: data.weekKey } : {}),
-    ...(data.items !== undefined ? { items: data.items } : {}),
-    ...(data.cells !== undefined ? { cells: data.cells } : {}),
+    items: data.items,
     updatedAt: Number(data.updatedAt),
     schemaVersion: data.schemaVersion,
+  };
+}
+
+function toSlotPlain(row) {
+  const data = typeof row.toJSON === "function" ? row.toJSON() : row;
+  return {
+    _id: data._id,
+    openid: data.openid,
+    date: data.date,
+    hour: Number(data.hour),
+    activityId: data.activityId,
+    updatedAt: Number(data.updatedAt),
+    schemaVersion: data.schemaVersion,
+  };
+}
+
+function buildDayDoc(date, rows) {
+  if (!rows || rows.length === 0) return null;
+  const slots = {};
+  let updatedAt = 0;
+  let openid = null;
+  for (const row of rows) {
+    const plain = toSlotPlain(row);
+    if (!openid) openid = plain.openid;
+    slots[String(plain.hour)] = plain.activityId;
+    if (plain.updatedAt > updatedAt) updatedAt = plain.updatedAt;
+  }
+  return {
+    date,
+    openid,
+    slots,
+    updatedAt,
+    schemaVersion: SCHEMA_VERSION,
   };
 }
 
@@ -82,60 +114,67 @@ function normalizeItems(items) {
   return { items: normalized };
 }
 
-function normalizeCells(cells) {
-  if (!cells || typeof cells !== "object" || Array.isArray(cells)) {
-    return { error: "cells 必须是对象" };
+function normalizeSlots(slots) {
+  if (!slots || typeof slots !== "object" || Array.isArray(slots)) {
+    return { error: "slots 必须是对象" };
   }
   const normalized = {};
-  for (const [key, value] of Object.entries(cells)) {
+  for (const [key, value] of Object.entries(slots)) {
     if (value === null || value === undefined) continue;
-    if (!CELL_KEY_RE.test(key)) {
-      return { error: `非法格子 key: ${key}，应为 d{0-6}-h{0-23}` };
+    if (!HOUR_KEY_RE.test(key)) {
+      return { error: `非法时段 key: ${key}，应为 0-23` };
     }
     if (typeof value !== "string" || !value) {
-      return { error: `格子 ${key} 的值必须是非空 activityId 字符串` };
+      return { error: `时段 ${key} 的值必须是非空 activityId 字符串` };
     }
-    normalized[key] = value;
+    normalized[Number(key)] = value;
   }
-  return { cells: normalized };
+  return { slots: normalized };
 }
 
 /**
- * 拉取当前用户事项 + 指定周的格子
- * body: { weekKeys?: string[] }
+ * 拉取当前用户事项 + 指定日期的时段
+ * body: { dates?: string[] }
  */
 router.post("/pull", async (req, res) => {
   const openid = requireOpenid(req, res);
   if (!openid) return;
 
-  const weekKeys = req.body?.weekKeys;
-  if (weekKeys !== undefined && !Array.isArray(weekKeys)) {
-    return res.status(400).send({ code: -1, error: "weekKeys 必须是字符串数组" });
+  const dates = req.body?.dates;
+  if (dates !== undefined && !Array.isArray(dates)) {
+    return res.status(400).send({ code: -1, error: "dates 必须是字符串数组" });
   }
 
-  const keys = Array.isArray(weekKeys)
-    ? [...new Set(weekKeys.filter((k) => typeof k === "string" && WEEK_KEY_RE.test(k)))]
+  const keys = Array.isArray(dates)
+    ? [...new Set(dates.filter((d) => typeof d === "string" && DATE_RE.test(d)))]
     : [];
 
   const activity = await FocusActivity.findByPk(openid);
 
-  const weeks = {};
+  const days = {};
   if (keys.length > 0) {
-    const ids = keys.map((weekKey) => `${openid}_${weekKey}`);
-    const rows = await FocusWeekCell.findAll({
-      where: { _id: ids, openid },
+    const rows = await FocusDaySlot.findAll({
+      where: { openid, date: { [Op.in]: keys } },
+      order: [
+        ["date", "ASC"],
+        ["hour", "ASC"],
+      ],
     });
-    const byWeekKey = new Map(rows.map((row) => [row.weekKey, row]));
-    for (const weekKey of keys) {
-      weeks[weekKey] = toPlain(byWeekKey.get(weekKey) || null);
+    const byDate = new Map();
+    for (const row of rows) {
+      if (!byDate.has(row.date)) byDate.set(row.date, []);
+      byDate.get(row.date).push(row);
+    }
+    for (const date of keys) {
+      days[date] = buildDayDoc(date, byDate.get(date) || []);
     }
   }
 
   res.send({
     code: 0,
     data: {
-      activities: toPlain(activity),
-      weeks,
+      activities: toActivityPlain(activity),
+      days,
     },
   });
 });
@@ -173,7 +212,7 @@ router.post("/upsertActivities", async (req, res) => {
       data: {
         accepted: false,
         reason: "lww_reject",
-        activities: toPlain(existing),
+        activities: toActivityPlain(existing),
       },
     });
   }
@@ -198,24 +237,25 @@ router.post("/upsertActivities", async (req, res) => {
     code: 0,
     data: {
       accepted: true,
-      activities: toPlain(saved),
+      activities: toActivityPlain(saved),
     },
   });
 });
 
 /**
- * 按 weekKey upsert 整周 cells（LWW）
- * body: { weekKey, cells, updatedAt, schemaVersion? }
+ * 按 date 整日替换 slots（LWW：与该日已有时段的 max(updatedAt) 比较）
+ * body: { date, slots, updatedAt, schemaVersion? }
+ * 清空某日时传 slots: {}
  */
-router.post("/upsertWeek", async (req, res) => {
+router.post("/upsertDay", async (req, res) => {
   const openid = requireOpenid(req, res);
   if (!openid) return;
 
-  const { weekKey, cells, updatedAt, schemaVersion = SCHEMA_VERSION } = req.body || {};
-  if (typeof weekKey !== "string" || !WEEK_KEY_RE.test(weekKey)) {
+  const { date, slots, updatedAt, schemaVersion = SCHEMA_VERSION } = req.body || {};
+  if (typeof date !== "string" || !DATE_RE.test(date)) {
     return res.status(400).send({
       code: -1,
-      error: "weekKey 必填，格式为 YYYY-MM-DD（周一）",
+      error: "date 必填，格式为 YYYY-MM-DD",
     });
   }
   if (!isPositiveMs(updatedAt)) {
@@ -228,53 +268,74 @@ router.post("/upsertWeek", async (req, res) => {
     });
   }
 
-  const normalized = normalizeCells(cells);
+  const normalized = normalizeSlots(slots);
   if (normalized.error) {
     return res.status(400).send({ code: -1, error: normalized.error });
   }
 
-  const docId = `${openid}_${weekKey}`;
-  const existing = await FocusWeekCell.findByPk(docId);
+  const existingRows = await FocusDaySlot.findAll({
+    where: { openid, date },
+    order: [["hour", "ASC"]],
+  });
   const clientUpdatedAt = Number(updatedAt);
+  const serverUpdatedAt = existingRows.reduce(
+    (max, row) => Math.max(max, Number(row.updatedAt)),
+    0
+  );
 
-  if (existing) {
-    if (existing.openid !== openid) {
-      return res.status(403).send({ code: -1, error: "无权操作该文档" });
-    }
-    if (clientUpdatedAt <= Number(existing.updatedAt)) {
-      return res.send({
-        code: 0,
-        data: {
-          accepted: false,
-          reason: "lww_reject",
-          week: toPlain(existing),
-        },
+  if (existingRows.length > 0 && clientUpdatedAt <= serverUpdatedAt) {
+    return res.send({
+      code: 0,
+      data: {
+        accepted: false,
+        reason: "lww_reject",
+        day: buildDayDoc(date, existingRows),
+      },
+    });
+  }
+
+  const keepHours = new Set(Object.keys(normalized.slots).map(Number));
+  const savedRows = await FocusDaySlot.sequelize.transaction(async (t) => {
+    const toDeleteIds = existingRows
+      .filter((row) => !keepHours.has(Number(row.hour)))
+      .map((row) => row._id);
+    if (toDeleteIds.length > 0) {
+      await FocusDaySlot.destroy({
+        where: { _id: toDeleteIds },
+        transaction: t,
       });
     }
-  }
 
-  const payload = {
-    _id: docId,
-    openid,
-    weekKey,
-    cells: normalized.cells,
-    updatedAt: clientUpdatedAt,
-    schemaVersion: SCHEMA_VERSION,
-  };
-
-  let saved;
-  if (existing) {
-    await existing.update(payload);
-    saved = existing;
-  } else {
-    saved = await FocusWeekCell.create(payload);
-  }
+    const byHour = new Map(existingRows.map((row) => [Number(row.hour), row]));
+    const rows = [];
+    for (const [hour, activityId] of Object.entries(normalized.slots)) {
+      const hourNum = Number(hour);
+      const payload = {
+        _id: `${openid}_${date}_h${hourNum}`,
+        openid,
+        date,
+        hour: hourNum,
+        activityId,
+        updatedAt: clientUpdatedAt,
+        schemaVersion: SCHEMA_VERSION,
+      };
+      const existing = byHour.get(hourNum);
+      if (existing) {
+        await existing.update(payload, { transaction: t });
+        rows.push(existing);
+      } else {
+        rows.push(await FocusDaySlot.create(payload, { transaction: t }));
+      }
+    }
+    rows.sort((a, b) => Number(a.hour) - Number(b.hour));
+    return rows;
+  });
 
   res.send({
     code: 0,
     data: {
       accepted: true,
-      week: toPlain(saved),
+      day: buildDayDoc(date, savedRows),
     },
   });
 });

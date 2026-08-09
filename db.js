@@ -100,35 +100,39 @@ const FocusActivity = sequelize.define(
   }
 );
 
-// 专注力周格子（一用户 × 一周一行）
-const FocusWeekCell = sequelize.define(
-  "FocusWeekCell",
+// 专注力日时段（一用户 × 一天 × 一时段一行）
+const FocusDaySlot = sequelize.define(
+  "FocusDaySlot",
   {
     _id: {
       type: DataTypes.STRING(96),
       primaryKey: true,
-      comment: "${openid}_${weekKey}",
+      comment: "${openid}_${date}_h{hour}",
     },
     openid: {
       type: DataTypes.STRING(64),
       allowNull: false,
       comment: "用户身份",
     },
-    weekKey: {
+    date: {
       type: DataTypes.STRING(10),
       allowNull: false,
-      comment: "该周周一日期 YYYY-MM-DD",
+      comment: "日期 YYYY-MM-DD",
     },
-    cells: {
-      type: DataTypes.JSON,
+    hour: {
+      type: DataTypes.INTEGER,
       allowNull: false,
-      defaultValue: {},
-      comment: "稀疏格子 map，key=d{day}-h{hour}",
+      comment: "小时 0-23",
+    },
+    activityId: {
+      type: DataTypes.STRING(64),
+      allowNull: false,
+      comment: "事项 id，对应 FocusActivity.items[].id",
     },
     updatedAt: {
       type: DataTypes.BIGINT,
       allowNull: false,
-      comment: "该周文档修订时间（ms），用于 LWW",
+      comment: "该时段修订时间（ms），用于 LWW",
     },
     schemaVersion: {
       type: DataTypes.INTEGER,
@@ -138,8 +142,19 @@ const FocusWeekCell = sequelize.define(
     },
   },
   {
-    tableName: "focus_week_cells",
+    tableName: "focus_day_slots",
     timestamps: false,
+    indexes: [
+      {
+        unique: true,
+        fields: ["openid", "date", "hour"],
+        name: "uk_focus_day_slot",
+      },
+      {
+        fields: ["openid", "date"],
+        name: "idx_focus_day_openid_date",
+      },
+    ],
   }
 );
 
@@ -148,7 +163,7 @@ async function init() {
   await Counter.sync({ alter: true });
   await WxUser.sync({ alter: true });
   await FocusActivity.sync({ alter: true });
-  await FocusWeekCell.sync({ alter: true });
+  await FocusDaySlot.sync({ alter: true });
 }
 
 // 导出初始化方法和模型
@@ -157,5 +172,5 @@ module.exports = {
   Counter,
   WxUser,
   FocusActivity,
-  FocusWeekCell,
+  FocusDaySlot,
 };
